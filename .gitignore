@@ -1,0 +1,18 @@
+# NEVER upload your live WhatsApp login session or Google Cloud keys!
+wa_session/
+wa_session_edge/
+service_account.json
+campaign_config.json
+
+# Protect your private customer lists and debug screenshots
+*.xlsx
+*.xls
+*.csv
+*.vcf
+debug_screenshots/
+
+# Ignore PyInstaller build folders and Python cache
+build/
+dist/
+*.spec
+__pycache__/
