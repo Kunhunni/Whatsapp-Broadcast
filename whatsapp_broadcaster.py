@@ -1,4 +1,4 @@
-# WhatsApp Smart Broadcaster (Multi-Image Loop + Double-Enter Send Edition)
+# WhatsApp Smart Broadcaster (Hardened Edition)
 #
 # Requirements:  pip install pandas openpyxl playwright pillow gspread
 # Needs Google Chrome or Microsoft Edge installed.
@@ -11,10 +11,10 @@ import json
 import time
 import queue
 import random
+import shutil
 import socket
 import tempfile
 import threading
-import urllib.parse
 import pandas as pd
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
@@ -37,7 +37,15 @@ else:
 
 CONFIG_FILE = os.path.join(BASE_DIR, "campaign_config.json")
 SERVICE_ACCOUNT_FILE = os.path.join(BASE_DIR, "service_account.json")
-OPT_OUT_KEYWORDS = {"stop", "unsubscribe", "opt out", "cancel", "remove"}
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+
+# Exact full-line opt-out phrases (English + Hinglish) to avoid false positives
+OPT_OUT_KEYWORDS = {
+    "stop", "please stop", "stop it", "stop messages", "stop updates",
+    "unsubscribe", "opt out", "opt-out", "optout", "cancel", "remove",
+    "remove me", "no more", "dont send", "don't send", "do not send",
+    "band karo", "band kro", "mat bhejo", "na bhejo", "msg mat karo",
+}
 
 WRITABLE_EXTS = {".xlsx", ".csv", ".tsv", ".txt", ".ods", ".json"}
 READ_ONLY_EXTS = {".xls", ".vcf"}
@@ -69,7 +77,7 @@ DEFAULT_CONFIG = {
     "daily_limit": 80,
     "country_code": "91",
     "pictures_only": True,
-    "optout_footer": False,
+    "optout_footer": True,
     "session_dir": "",
     "browser": "auto",
 }
@@ -105,8 +113,19 @@ def load_config():
 
 
 def save_config(cfg):
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=4, ensure_ascii=False)
+    parent = os.path.dirname(os.path.abspath(CONFIG_FILE)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".cfg_", suffix=".json", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=4, ensure_ascii=False)
+        os.replace(tmp_path, CONFIG_FILE)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def spin_text(template: str) -> str:
@@ -162,12 +181,27 @@ def is_subscribed(value) -> bool:
     return str(value).strip().lower() in SUBSCRIBED_VALUES
 
 
+def is_campaign_done(value, campaign_id: str) -> bool:
+    v = str(value).strip()
+    return v == campaign_id or v.startswith(f"{campaign_id} [")
+
+
 def clean_phone(raw, country_code="") -> str:
-    phone = re.sub(r"\.0+$", "", str(raw).strip())
-    phone = "".join(filter(str.isdigit, phone)).lstrip("0")
-    if country_code and len(phone) == 10:
-        phone = country_code + phone
-    return phone
+    """Handles multi-number ERP cells (e.g. '9811012345 / 9811099999') safely."""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    cleaned_chunks = []
+    for chunk in re.split(r"[,;/|\n]+", text):
+        p = re.sub(r"\.0+$", "", chunk.strip())
+        p = "".join(filter(str.isdigit, p)).lstrip("0")
+        if country_code and len(p) == 10:
+            p = country_code + p
+        if p:
+            cleaned_chunks.append(p)
+            if 10 <= len(p) <= 15:
+                return p
+    return cleaned_chunks[0] if cleaned_chunks else ""
 
 
 def _norm_header(text) -> str:
@@ -182,9 +216,9 @@ def has_customer_opted_out(page) -> bool:
     count = incoming_bubbles.count()
     for i in range(max(0, count - 3), count):
         text = incoming_bubbles.nth(i).inner_text().strip().lower()
-        for line in (l.strip() for l in text.split("\n") if l.strip()):
-            cleaned = line.strip(" .!?,")
-            if cleaned in OPT_OUT_KEYWORDS or re.match(r"^stop\b", cleaned):
+        for line in (l.strip() for l in text.splitlines() if l.strip()):
+            cleaned = re.sub(r"\s+", " ", line.strip(" .!?,\"'"))
+            if cleaned in OPT_OUT_KEYWORDS:
                 return True
     return False
 
@@ -206,6 +240,66 @@ def wait_for_chat_or_invalid(page, timeout=30000) -> str:
             pass
         time.sleep(0.5)
     return "TIMEOUT"
+
+
+def type_multiline_text(page, text: str):
+    """Types multiline text using Shift+Enter so newlines don't prematurely submit."""
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        if line:
+            page.keyboard.insert_text(line)
+        if idx < len(lines) - 1:
+            page.keyboard.press("Shift+Enter")
+
+
+def send_attached_media(page, attach_selector: str, menu_pattern, files, caption: str, log):
+    """Attaches files, optionally types caption inside preview modal, clicks Send, and waits for closure."""
+    page.locator('#main footer').locator(attach_selector).first.click()
+    time.sleep(0.8)
+
+    with page.expect_file_chooser(timeout=15000) as fc_info:
+        page.get_by_text(menu_pattern).first.click()
+    fc_info.value.set_files(files)
+
+    # Since the main composer is empty (no &text= in URL), the only Send button is inside the media modal
+    send_btn = page.locator(
+        'div[role="button"][aria-label="Send"], '
+        'button[aria-label="Send"], '
+        'span[data-icon="send"], '
+        'span[data-icon="wds-ic-send-filled"]'
+    ).last
+    send_btn.wait_for(state="visible", timeout=25000)
+    time.sleep(random.uniform(1.0, 1.8))
+
+    if caption:
+        caption_box = page.locator(
+            'div[contenteditable="true"][aria-label*="caption" i], '
+            'div[contenteditable="true"][data-placeholder*="caption" i], '
+            'div[role="textbox"][contenteditable="true"]'
+        )
+        typed = False
+        # Pick the first visible caption box that isn't inside #main footer
+        for i in range(caption_box.count()):
+            candidate = caption_box.nth(i)
+            try:
+                if candidate.is_visible() and not candidate.evaluate("el => !!el.closest('#main footer')"):
+                    candidate.click()
+                    time.sleep(0.3)
+                    type_multiline_text(page, caption)
+                    time.sleep(0.5)
+                    typed = True
+                    break
+            except PlaywrightError:
+                continue
+        if not typed:
+            log("⚠️ Couldn't find the media caption box — sending media without caption.")
+
+    send_btn.click()
+    try:
+        send_btn.wait_for(state="hidden", timeout=25000)
+    except PlaywrightTimeoutError:
+        log("⚠️ Media preview took unusually long to close — verifying upload before continuing.")
+    time.sleep(random.uniform(2.5, 4.0))
 
 
 NETWORK_ERROR_MARKERS = (
@@ -232,7 +326,7 @@ def short_error(error) -> str:
 
 
 def prepare_images(files, log):
-    """Converts .webp files to .jpg so WhatsApp never sends them as stickers."""
+    """Converts .webp files to .jpg in a temp folder (returned so caller cleans it up)."""
     out, warned, tmp_dir = [], False, None
     for f in files:
         if f.lower().endswith(".webp"):
@@ -251,7 +345,7 @@ def prepare_images(files, log):
             except Exception as e:
                 log(f"⚠️ Couldn't convert {os.path.basename(f)}: {e}")
         out.append(f)
-    return out
+    return out, tmp_dir
 
 
 # ---------------------------------------------------------------------------
@@ -406,28 +500,60 @@ class CustomerDataStore:
                 "Couldn't find a phone column. Name it 'Phone' or 'Mobile'. "
                 f"Columns found: {', '.join(df.columns)}"
             )
+        # Safe opt-in default: never auto-subscribe unconsented lists
         if "Subscribed" not in df.columns:
-            df["Subscribed"] = "yes"
-            self.notes.append("No 'Subscribed' column found — added one and marked everyone 'yes'.")
+            df["Subscribed"] = "no"
+            self.notes.append(
+                "No 'Subscribed' column found — defaulted everyone to 'no'. "
+                "Add 'Subscribed' = 'yes' for opted-in contacts before sending."
+            )
         if "Last_Campaign" not in df.columns:
             df["Last_Campaign"] = ""
         return df
 
     def summary(self, campaign_id):
         sub = self.df["Subscribed"].map(is_subscribed)
-        pending = sub & (self.df["Last_Campaign"].str.strip() != campaign_id)
+        done = self.df["Last_Campaign"].map(lambda v: is_campaign_done(v, campaign_id))
+        pending = sub & (~done)
         return {"total": len(self.df), "subscribed": int(sub.sum()), "pending": int(pending.sum())}
 
-    def update_cell(self, index, column, value):
-        self.df.at[index, column] = value
+    def _find_gsheet_row(self, raw_phone: str, country_code: str = ""):
+        """Dynamically finds the current row in Google Sheets to avoid row-shift overwrites."""
+        phone_orig = self.reverse.get("Phone", "Phone")
+        phone_col = self.col_map.get(phone_orig) or self.col_map.get("Phone")
+        if not phone_col:
+            return None
+        target_clean = clean_phone(raw_phone, country_code)
+        target_raw = str(raw_phone).strip()
+        col_vals = self.ws.col_values(phone_col)
+        for row_num, cell_val in enumerate(col_vals[1:], start=2):
+            if target_clean and clean_phone(cell_val, country_code) == target_clean:
+                return row_num
+            if not target_clean and str(cell_val).strip() == target_raw:
+                return row_num
+        return None
+
+    def update_row(self, index, updates: dict, raw_phone: str = "", country_code: str = ""):
+        for col, val in updates.items():
+            self.df.at[index, col] = val
+
         if self.is_gsheet:
-            orig_col = self.reverse.get(column, column)
-            sheet_col = self.col_map.get(orig_col) or self.col_map.get(column)
-            if sheet_col:
-                self.ws.update_cell(index + 2, sheet_col, value)
+            row_num = self._find_gsheet_row(raw_phone, country_code) if raw_phone else (index + 2)
+            if row_num is None:
+                self.log(f"⚠️ Contact ({raw_phone}) moved or deleted in Google Sheet — skipped remote update.")
+                return
+            for col, val in updates.items():
+                orig_col = self.reverse.get(col, col)
+                sheet_col = self.col_map.get(orig_col) or self.col_map.get(col)
+                if sheet_col:
+                    self.ws.update_cell(row_num, sheet_col, val)
             return
+
         self.dirty = True
         self.save()
+
+    def update_cell(self, index, column, value, raw_phone: str = "", country_code: str = ""):
+        self.update_row(index, {column: value}, raw_phone=raw_phone, country_code=country_code)
 
     def _converted_path(self):
         base = os.path.splitext(self.path)[0]
@@ -438,15 +564,28 @@ class CustomerDataStore:
         return candidate
 
     def _write(self):
+        """Atomic write via temp file + os.replace so crashes never corrupt the master file."""
         out = self.df.rename(columns=self.reverse)
-        if self.ext == ".xlsx":
-            out.to_excel(self.path, index=False)
-        elif self.ext == ".ods":
-            out.to_excel(self.path, index=False, engine="odf")
-        elif self.ext == ".json":
-            out.to_json(self.path, orient="records", force_ascii=False, indent=2)
-        else:
-            out.to_csv(self.path, index=False, sep=self.sep, encoding="utf-8-sig")
+        parent_dir = os.path.dirname(os.path.abspath(self.path)) or "."
+        fd, tmp_path = tempfile.mkstemp(prefix=".wa_tmp_", suffix=self.ext, dir=parent_dir)
+        os.close(fd)
+        try:
+            if self.ext == ".xlsx":
+                out.to_excel(tmp_path, index=False)
+            elif self.ext == ".ods":
+                out.to_excel(tmp_path, index=False, engine="odf")
+            elif self.ext == ".json":
+                out.to_json(tmp_path, orient="records", force_ascii=False, indent=2)
+            else:
+                out.to_csv(tmp_path, index=False, sep=self.sep, encoding="utf-8-sig")
+            os.replace(tmp_path, self.path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     def save(self):
         if self.is_gsheet:
@@ -482,6 +621,8 @@ class BroadcastApp:
         self.auto_start = auto_start
         self.config = load_config()
         self.ui_queue = queue.Queue()
+        self._log_lock = threading.Lock()
+        os.makedirs(LOG_DIR, exist_ok=True)
 
         self._setup_styles()
         self._build_ui()
@@ -674,7 +815,18 @@ class BroadcastApp:
         self.log_box.tag_configure("warn", foreground=c["log_warn"])
         self.log_box.tag_configure("err", foreground=c["log_err"])
 
+    def _write_log_file(self, message: str):
+        log_path = os.path.join(LOG_DIR, f"broadcast_{time.strftime('%Y-%m-%d')}.log")
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}\n"
+        try:
+            with self._log_lock:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(line)
+        except OSError:
+            pass
+
     def log(self, message):
+        self._write_log_file(message)
         self.ui_queue.put(("log", message))
 
     def _progress(self, sent, limit):
@@ -800,7 +952,7 @@ class BroadcastApp:
                     f"{info['pending']} still to receive this campaign")
             for note in store.notes:
                 text += f"\n⚠  {note}"
-            self._set_label(self.lbl_data, text, "ok")
+            self._set_label(self.lbl_data, text, "ok" if not store.notes else "err")
         except Exception as e:
             self._set_label(self.lbl_data, f"❌  {e}", "err")
 
@@ -962,12 +1114,17 @@ class BroadcastApp:
         for note in store.notes:
             self.log(f"⚠️ {note}")
 
+        info = store.summary(cfg["campaign_id"])
+        if info["pending"] == 0:
+            self.log("ℹ️ No subscribed pending contacts found for this campaign — nothing to send.")
+            return
+
         all_files = [p.strip() for p in cfg["image_path"].split(";") if p.strip()]
         image_files = [f for f in all_files if not f.lower().endswith(".pdf")]
         pdf_files = [f for f in all_files if f.lower().endswith(".pdf")]
-        image_files = prepare_images(image_files, self.log)
+        image_files, tmp_media_dir = prepare_images(image_files, self.log)
 
-        sent_today = invalid = optouts = dupes = 0
+        sent_today = invalid = optouts = dupes = partial = 0
         limit = cfg["daily_limit"]
         campaign_id = cfg["campaign_id"]
         country_code = cfg["country_code"]
@@ -975,155 +1132,180 @@ class BroadcastApp:
         done_phones = {
             clean_phone(r["Phone"], country_code)
             for _, r in df.iterrows()
-            if str(r.get("Last_Campaign", "")).strip() == campaign_id
+            if is_campaign_done(r.get("Last_Campaign", ""), campaign_id)
         }
 
-        with sync_playwright() as p:
-            context = self._launch_browser(
-                p, cfg.get("browser", "auto"),
-                (cfg.get("session_dir") or "").strip() or BASE_DIR
-            )
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                page.on("dialog", lambda dialog: dialog.accept())
-                self.log("🌐 Opening WhatsApp Web...")
-                if not self.goto_with_retry(page, "https://web.whatsapp.com"):
-                    return
-                try:
-                    page.wait_for_selector("#pane-side", timeout=120000)
-                except PlaywrightTimeoutError:
-                    self.log("❌ Login timed out. Scan the QR code and try again.")
-                    return
-
-                self.log(f"✅ Logged in! Campaign: {campaign_id}")
-
-                attach_selector = (
-                    'div[title="Attach"], button[aria-label="Attach"], '
-                    'span[data-icon="plus"], span[data-icon="plus-rounded"]'
+        try:
+            with sync_playwright() as p:
+                context = self._launch_browser(
+                    p, cfg.get("browser", "auto"),
+                    (cfg.get("session_dir") or "").strip() or BASE_DIR
                 )
+                try:
+                    page = context.pages[0] if context.pages else context.new_page()
+                    page.on("dialog", lambda dialog: dialog.accept())
+                    self.log("🌐 Opening WhatsApp Web...")
+                    if not self.goto_with_retry(page, "https://web.whatsapp.com"):
+                        return
+                    try:
+                        page.wait_for_selector("#pane-side", timeout=120000)
+                    except PlaywrightTimeoutError:
+                        self.log("❌ Login timed out. Scan the QR code and try again.")
+                        return
 
-                for index, row in df.iterrows():
-                    if not self.is_running:
-                        self.log("⏹ Broadcast stopped by user.")
-                        break
-                    if sent_today >= limit:
-                        self.log(f"🎯 Reached daily limit ({limit}). Will resume tomorrow!")
-                        break
+                    self.log(f"✅ Logged in! Campaign: {campaign_id}")
 
-                    if not is_subscribed(row.get("Subscribed", "")):
-                        continue
-                    if str(row.get("Last_Campaign", "")).strip() == campaign_id:
-                        continue
+                    attach_selector = (
+                        'div[title="Attach"], button[aria-label="Attach"], '
+                        'span[data-icon="plus"], span[data-icon="plus-rounded"]'
+                    )
+                    photos_menu_re = re.compile(r"photos?\s*(&|and)\s*videos?", re.I)
+                    doc_menu_re = re.compile(r"^\s*document", re.I)
 
-                    name = str(row["Name"]).strip()
-                    phone = clean_phone(row["Phone"], country_code)
+                    for index, row in df.iterrows():
+                        if not self.is_running:
+                            self.log("⏹ Broadcast stopped by user.")
+                            break
+                        if sent_today >= limit:
+                            self.log(f"🎯 Reached daily limit ({limit}). Will resume tomorrow!")
+                            break
 
-                    if not 10 <= len(phone) <= 15:
-                        self.log(f"🚫 {name or 'Row'} ({phone}) has an invalid length! Flagging as Invalid.")
-                        store.update_cell(index, "Subscribed", "Invalid")
-                        store.update_cell(index, "Last_Campaign", "Invalid Phone Format")
-                        invalid += 1
-                        continue
+                        if not is_subscribed(row.get("Subscribed", "")):
+                            continue
+                        if is_campaign_done(row.get("Last_Campaign", ""), campaign_id):
+                            continue
 
-                    if phone in done_phones:
-                        self.log(f"♻️ {name or phone} ({phone}) already messaged — skipping duplicate.")
-                        store.update_cell(index, "Last_Campaign", campaign_id)
-                        dupes += 1
-                        continue
+                        name = str(row["Name"]).strip()
+                        raw_phone = str(row["Phone"]).strip()
+                        phone = clean_phone(raw_phone, country_code)
 
-                    caption = build_caption(name or "there", cfg)
-                    if caption:
-                        encoded_caption = urllib.parse.quote(caption)
-                        target_url = f"https://web.whatsapp.com/send?phone={phone}&text={encoded_caption}"
-                    else:
+                        if not 10 <= len(phone) <= 15:
+                            self.log(f"🚫 {name or 'Row'} ({raw_phone}) has an invalid length! Flagging as Invalid.")
+                            store.update_row(
+                                index,
+                                {"Subscribed": "Invalid", "Last_Campaign": "Invalid Phone Format"},
+                                raw_phone=raw_phone,
+                                country_code=country_code,
+                            )
+                            invalid += 1
+                            continue
+
+                        if phone in done_phones:
+                            self.log(f"♻️ {name or phone} ({phone}) already messaged — skipping duplicate.")
+                            store.update_row(
+                                index,
+                                {"Last_Campaign": campaign_id},
+                                raw_phone=raw_phone,
+                                country_code=country_code,
+                            )
+                            dupes += 1
+                            continue
+
+                        caption = build_caption(name or "there", cfg)
                         target_url = f"https://web.whatsapp.com/send?phone={phone}"
 
-                    label = name or phone
-                    self.log(f"[{sent_today + 1}/{limit}] Checking {label} ({phone})...")
-                    if not self.goto_with_retry(page, target_url):
-                        break
+                        label = name or phone
+                        self.log(f"[{sent_today + 1}/{limit}] Checking {label} ({phone})...")
+                        if not self.goto_with_retry(page, target_url):
+                            break
 
-                    try:
-                        status = wait_for_chat_or_invalid(page, timeout=30000)
+                        media_sent = False
+                        try:
+                            status = wait_for_chat_or_invalid(page, timeout=30000)
 
-                        if status == "INVALID":
-                            self.log(f"🚫 {label} ({phone}) is NOT on WhatsApp! Marked 'Invalid' in sheet.")
-                            store.update_cell(index, "Subscribed", "Invalid")
-                            store.update_cell(index, "Last_Campaign", "Not on WhatsApp")
-                            invalid += 1
-                            time.sleep(2)
-                            continue
-                        elif status == "TIMEOUT":
-                            self.log(f"⚠️ Slow connection loading {label} — will retry next run.")
-                            continue
+                            if status == "INVALID":
+                                self.log(f"🚫 {label} ({phone}) is NOT on WhatsApp! Marked 'Invalid' in sheet.")
+                                store.update_row(
+                                    index,
+                                    {"Subscribed": "Invalid", "Last_Campaign": "Not on WhatsApp"},
+                                    raw_phone=raw_phone,
+                                    country_code=country_code,
+                                )
+                                invalid += 1
+                                time.sleep(2)
+                                continue
+                            elif status == "TIMEOUT":
+                                self.log(f"⚠️ Slow connection loading {label} — will retry next run.")
+                                continue
 
-                        time.sleep(random.uniform(2.0, 3.0))
+                            time.sleep(random.uniform(2.0, 3.0))
 
-                        if has_customer_opted_out(page):
-                            self.log(f"🛑 {label} replied STOP! Marked 'No' in sheet.")
-                            store.update_cell(index, "Subscribed", "No")
-                            optouts += 1
-                            continue
+                            if has_customer_opted_out(page):
+                                self.log(f"🛑 {label} replied STOP! Marked 'No' in sheet.")
+                                store.update_row(
+                                    index,
+                                    {"Subscribed": "No"},
+                                    raw_phone=raw_phone,
+                                    country_code=country_code,
+                                )
+                                optouts += 1
+                                continue
 
-                        # 1. Click 'Photos & videos' in the menu and intercept the file chooser (never sends as stickers)
-                        if image_files:
-                            self.log(f"📎 Attaching {len(image_files)} photo(s) via 'Photos & videos'...")
-                            page.locator('#main footer').locator(attach_selector).first.click()
-                            time.sleep(1.0)
+                            # 1. Send images (with caption inside the modal if present)
+                            if image_files:
+                                self.log(f"📎 Sending {len(image_files)} photo(s)...")
+                                send_attached_media(
+                                    page, attach_selector, photos_menu_re,
+                                    image_files, caption, self.log
+                                )
+                                media_sent = True
 
-                            with page.expect_file_chooser(timeout=15000) as fc_info:
-                                page.get_by_text(re.compile(r"photos?\s*(&|and)\s*videos?", re.I)).first.click()
-                            fc_info.value.set_files(image_files)
+                            # 2. Send PDFs (attach caption only if no images already carried it)
+                            if pdf_files:
+                                self.log(f"📄 Sending {len(pdf_files)} PDF(s)...")
+                                pdf_caption = "" if image_files else caption
+                                send_attached_media(
+                                    page, attach_selector, doc_menu_re,
+                                    pdf_files, pdf_caption, self.log
+                                )
+                                media_sent = True
 
-                            time.sleep(random.uniform(3.0, 4.5))
-                            self.log("🚀 Pressing Enter to send photos...")
-                            page.keyboard.press("Enter")
-                            time.sleep(1.5)
-                            page.keyboard.press("Enter")  # Double tap ensures image modal submits instantly
-                            time.sleep(4.5)
+                            sent_today += 1
+                            done_phones.add(phone)
+                            store.update_row(
+                                index,
+                                {"Last_Campaign": campaign_id},
+                                raw_phone=raw_phone,
+                                country_code=country_code,
+                            )
+                            self._progress(sent_today, limit)
+                            self.log(f"✅ Sent media ({len(all_files)} file[s]) to {label}! ({sent_today}/{limit})")
 
-                        # 2. Click 'Document' in the menu and intercept the file chooser for PDFs
-                        if pdf_files:
-                            self.log(f"📄 Attaching {len(pdf_files)} PDF(s) via 'Document'...")
-                            page.locator('#main footer').locator(attach_selector).first.click()
-                            time.sleep(1.0)
+                            if sent_today < limit and self.is_running:
+                                if sent_today % 10 == 0:
+                                    coffee_break = random.randint(300, 480)
+                                    self.log(f"☕ Sent {sent_today} messages. Taking a {coffee_break // 60}m break...")
+                                    self.wait(coffee_break)
+                                else:
+                                    delay = random.randint(60, 120)
+                                    self.log(f"⏳ Safe anti-spam wait: {delay}s...")
+                                    self.wait(delay)
 
-                            with page.expect_file_chooser(timeout=15000) as fc_info:
-                                page.get_by_text(re.compile(r"^\s*document", re.I)).first.click()
-                            fc_info.value.set_files(pdf_files)
-
-                            time.sleep(random.uniform(3.0, 4.5))
-                            self.log("🚀 Pressing Enter to send PDF(s)...")
-                            page.keyboard.press("Enter")
-                            time.sleep(1.5)
-                            page.keyboard.press("Enter")
-                            time.sleep(4.5)
-
-                        sent_today += 1
-                        done_phones.add(phone)
-                        store.update_cell(index, "Last_Campaign", campaign_id)
-                        self._progress(sent_today, limit)
-                        self.log(f"✅ Sent media ({len(all_files)} file[s]) to {label}! ({sent_today}/{limit})")
-
-                        if sent_today < limit and self.is_running:
-                            if sent_today % 10 == 0:
-                                coffee_break = random.randint(300, 480)
-                                self.log(f"☕ Sent {sent_today} messages. Taking a {coffee_break // 60}m break...")
-                                self.wait(coffee_break)
+                        except Exception as e:
+                            if media_sent:
+                                partial += 1
+                                done_phones.add(phone)
+                                store.update_row(
+                                    index,
+                                    {"Last_Campaign": f"{campaign_id} [partial]"},
+                                    raw_phone=raw_phone,
+                                    country_code=country_code,
+                                )
+                                self.log(f"⚠️ Partial send for {label} (images sent, later step failed: {short_error(e)}). Marked [partial] to avoid duplicate blast.")
                             else:
-                                delay = random.randint(60, 120)
-                                self.log(f"⏳ Safe anti-spam wait: {delay}s...")
-                                self.wait(delay)
+                                self.log(f"❌ Error with {label}: {e}")
 
-                    except Exception as e:
-                        self.log(f"❌ Error with {label}: {e}")
-
-                if store.dirty:
-                    store.save()
-                self.log(f"📊 Summary — sent: {sent_today} · invalid: {invalid} · "
-                         f"opted out: {optouts} · duplicates skipped: {dupes}")
-            finally:
-                context.close()
+                    if store.dirty:
+                        store.save()
+                    self.log(
+                        f"📊 Summary — sent: {sent_today} · partial: {partial} · invalid: {invalid} · "
+                        f"opted out: {optouts} · duplicates skipped: {dupes}"
+                    )
+                finally:
+                    context.close()
+        finally:
+            if tmp_media_dir and os.path.exists(tmp_media_dir):
+                shutil.rmtree(tmp_media_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
