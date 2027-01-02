@@ -1,15 +1,9 @@
-# WhatsApp Smart Broadcaster V3 — Unified Human-Behavior Edition
+# WhatsApp Smart Broadcaster V3.1 — Hardened Human-Behavior Edition
 #
-# Features:
-#   • Desktop-First Engine (pywinauto UIA + whatsapp://) with automatic Playwright SPA fallback
-#   • In-App SPA Chat Navigation (New Chat lookup; avoids full WhatsApp Web reloads)
-#   • Media-Only OR Custom Drip-Writer Typing (char-by-char cadence, pauses, rare typos + backspace)
-#   • Pause / Resume / Skip / Retry manual takeover with 4-second hand-off & safe chat re-opening
-#   • Active-Conversation Guard (skips unanswered buyer inquiries) & 24h Mobile-Reply Cooldown
-#   • Right-Skewed Pacing, Irregular Break Chunks (6–13), Daily Cap Jitter, Off-Center Mouse Glides
-#   • Per-Send Image Hash Jitter (1–2px trim, JPEG quality variance, EXIF strip, .webp conversion)
-#   • 100% Read-Only Excel/CSV/VCF/Google Sheets + Separate SQLite History & Opt-Out Database
-#   • Tag Filtering, Saved Presets, Send-Test Preview, Business-Hours Guard, Daily Audit Logs
+# Patches in V3.1:
+#   • Scoped New Chat drawer lookup (eliminates accidental #pane-side inbox clicks)
+#   • 3-tier Active Chat Verification before every send (blocks wrong-customer sends)
+#   • Fitts's-law + minimum-jerk ease-in/ease-out mouse trajectories with subtle overshoot
 #
 # Requirements:
 #   pip install pandas openpyxl playwright pillow gspread pywinauto
@@ -108,6 +102,11 @@ QWERTY_NEIGHBORS = {
     "k": "jiolm", "l": "kop", "m": "njk", "n": "bhjm", "o": "iklp",
     "p": "ol", "q": "wa", "r": "edft", "s": "awedxz", "t": "rfgy",
     "u": "yhji", "v": "cfgb", "w": "qase", "x": "zsdc", "y": "tghu", "z": "asx",
+}
+
+STATIC_NEW_CHAT_ITEMS = {
+    "new group", "new contact", "new community", "new broadcast",
+    "back", "cancel", "clear", "search",
 }
 
 DEFAULT_PRESETS = {
@@ -224,7 +223,78 @@ def save_presets(presets: dict):
 
 
 # ---------------------------------------------------------------------------
-# Spintax, Placeholders, Human Pacing & Media Helpers
+# Fitts's-Law + Minimum-Jerk Human Mouse Kinematics
+# ---------------------------------------------------------------------------
+def generate_fitts_trajectory(sx: float, sy: float, tx: float, ty: float, target_w: float, target_h: float):
+    """
+    Returns a list of (x, y, dt_seconds) waypoints following:
+      - Fitts's Law total duration: MT = a + b * log2(D / W + 1)
+      - Minimum-jerk ease-in / ease-out velocity profile: s(u) = 10u^3 - 15u^4 + 6u^5
+      - Curved quadratic Bezier arc + damped mid-flight micro-tremor
+      - Occasional subtle 4–8px overshoot + corrective pull-in on longer moves
+    """
+    dist = math.hypot(tx - sx, ty - sy)
+    if dist < 2.0:
+        return [(tx, ty, random.uniform(0.03, 0.06))]
+
+    eff_w = max(8.0, min(float(target_w), float(target_h)))
+    index_of_difficulty = math.log2(dist / eff_w + 1.0)
+    total_mt = (0.14 + 0.085 * index_of_difficulty) * random.uniform(0.88, 1.18)
+    total_mt = max(0.16, min(0.62, total_mt))
+
+    # Optional natural overshoot on longer glides (> 260px)
+    overshoot = dist > 260.0 and random.random() < 0.25
+    if overshoot:
+        ux, uy = (tx - sx) / dist, (ty - sy) / dist
+        over_dist = random.uniform(4.0, 8.5)
+        main_tx = tx + ux * over_dist + random.uniform(-2.0, 2.0)
+        main_ty = ty + uy * over_dist + random.uniform(-2.0, 2.0)
+        main_mt = total_mt * 0.84
+        corr_mt = total_mt * 0.16
+    else:
+        main_tx, main_ty = tx, ty
+        main_mt, corr_mt = total_mt, 0.0
+
+    # Perpendicular arc bow scaled to distance
+    ux, uy = (main_tx - sx) / max(1.0, dist), (main_ty - sy) / max(1.0, dist)
+    px, py = -uy, ux
+    bow = random.uniform(-1.0, 1.0) * min(55.0, max(10.0, dist * 0.14))
+    cx = (sx + main_tx) / 2.0 + px * bow
+    cy = (sy + main_ty) / 2.0 + py * bow
+
+    steps = max(12, min(34, int(dist / 22.0) + random.randint(5, 9)))
+    base_dt = main_mt / steps
+    points = []
+
+    for i in range(1, steps + 1):
+        u = i / steps
+        # Minimum-jerk polynomial: velocity = 0 at u=0 and u=1, peak at u=0.5
+        s = (10.0 * (u ** 3)) - (15.0 * (u ** 4)) + (6.0 * (u ** 5))
+        bx = ((1.0 - s) ** 2) * sx + 2.0 * (1.0 - s) * s * cx + (s ** 2) * main_tx
+        by = ((1.0 - s) ** 2) * sy + 2.0 * (1.0 - s) * s * cy + (s ** 2) * main_ty
+
+        # Attenuated hand tremor in mid-flight (zero at start and end)
+        tremor = math.sin(math.pi * u) * 1.4
+        bx += random.uniform(-tremor, tremor)
+        by += random.uniform(-tremor, tremor)
+        dt = base_dt * random.uniform(0.82, 1.18)
+        points.append((max(0.0, bx), max(0.0, by), dt))
+
+    if overshoot:
+        corr_steps = random.randint(3, 5)
+        corr_dt = corr_mt / corr_steps
+        for j in range(1, corr_steps + 1):
+            u = j / corr_steps
+            s = (3.0 * (u ** 2)) - (2.0 * (u ** 3))
+            rx = main_tx + (tx - main_tx) * s
+            ry = main_ty + (ty - main_ty) * s
+            points.append((max(0.0, rx), max(0.0, ry), corr_dt * random.uniform(0.85, 1.15)))
+
+    return points
+
+
+# ---------------------------------------------------------------------------
+# Spintax, Placeholders, Phone & Media Helpers
 # ---------------------------------------------------------------------------
 def _norm_header(text) -> str:
     return re.sub(r"[\s_\-]+", " ", str(text).strip().lower())
@@ -289,6 +359,35 @@ def clean_phone(raw, country_code="") -> str:
     return cleaned_chunks[0] if cleaned_chunks else ""
 
 
+def extract_phone_digit_runs(text: str):
+    """Finds formatted phone-like digit sequences (>= 8 digits) line by line."""
+    runs = []
+    for line in (text or "").splitlines():
+        for m in re.finditer(r"[\+\d][\d\s\-\(\)\.]{7,20}\d", line):
+            digits = "".join(ch for ch in m.group(0) if ch.isdigit())
+            if len(digits) >= 8:
+                runs.append(digits)
+    return runs
+
+
+def phone_matches_text(target_phone: str, text: str) -> bool:
+    tail = target_phone[-10:] if len(target_phone) >= 10 else target_phone
+    if not tail:
+        return False
+    for digits in extract_phone_digit_runs(text):
+        if digits.endswith(tail) or tail in digits:
+            return True
+    return False
+
+
+def text_has_conflicting_phone(target_phone: str, text: str) -> bool:
+    tail = target_phone[-10:] if len(target_phone) >= 10 else target_phone
+    runs = [d for d in extract_phone_digit_runs(text) if len(d) >= 10]
+    if not runs:
+        return False
+    return not any(d.endswith(tail) or tail in d for d in runs)
+
+
 def parse_tags(raw) -> set:
     return {t.strip().lower() for t in re.split(r"[,;|]+", str(raw or "")) if t.strip()}
 
@@ -321,7 +420,6 @@ def is_within_business_hours(start_str: str, end_str: str) -> bool:
 
 
 def compute_effective_limit(target_limit: int, jitter_enabled: bool) -> int:
-    """Adds natural daily cap variance (roughly -10% to +5%) so sessions don't stop on exact multiples."""
     if not jitter_enabled or target_limit < 10:
         return target_limit
     low = max(1, int(round(target_limit * 0.90)))
@@ -330,7 +428,7 @@ def compute_effective_limit(target_limit: int, jitter_enabled: bool) -> int:
 
 
 def skewed_inter_contact_delay() -> int:
-    """Right-skewed human pacing: mostly 55–120s with occasional natural 2.5–4.5m counter distractions."""
+    """Right-skewed human pacing: mostly 55–120s with occasional natural 2.5–4.5m counter gaps."""
     if random.random() < 0.14:
         return int(round(random.triangular(145, 275, 185)))
     return int(round(random.triangular(52, 130, 78)))
@@ -345,11 +443,9 @@ def is_opt_out_text(text: str) -> bool:
 
 
 def is_today_in_pre_plain_text(pre_plain: str) -> bool:
-    """Checks WhatsApp's data-pre-plain-text attribute like '[3:14 pm, 02/01/2027] Rahul: ' for today."""
     if not pre_plain:
         return False
     today = datetime.now()
-    # Match common DD/MM/YYYY, D/M/YYYY, MM/DD/YYYY, YYYY-MM-DD formats
     candidates = {
         today.strftime("%d/%m/%Y"),
         today.strftime("%m/%d/%Y"),
@@ -364,12 +460,6 @@ def is_today_in_pre_plain_text(pre_plain: str) -> bool:
 
 
 def build_contact_media_bundle(image_files, pdf_files, jitter_enabled: bool, log):
-    """
-    Creates a single per-contact temp folder holding:
-      - Jittered JPEG copies of images (1–2px trim, quality 88–94, EXIF stripped, .webp -> .jpg)
-      - Copies of PDFs (unmodified, staged in same folder so Windows File Dialog selects cleanly)
-    Caller MUST delete the returned temp_dir in a finally block right after sending.
-    """
     contact_tmp = tempfile.mkdtemp(prefix="wa_send_")
     out_images, out_pdfs = [], []
     warned_pil = False
@@ -380,7 +470,6 @@ def build_contact_media_bundle(image_files, pdf_files, jitter_enabled: bool, log
         if Image is not None and (jitter_enabled or is_webp):
             try:
                 with Image.open(src) as im:
-                    # Flatten transparency onto white background so product PNGs never get black boxes
                     if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
                         rgba = im.convert("RGBA")
                         bg = Image.new("RGB", rgba.size, (255, 255, 255))
@@ -398,7 +487,6 @@ def build_contact_media_bundle(image_files, pdf_files, jitter_enabled: bool, log
 
                     quality = random.randint(88, 94) if jitter_enabled else 92
                     dst = os.path.join(contact_tmp, f"{base}_{idx}.jpg")
-                    # Saving fresh JPEG strips EXIF and yields a unique file hash
                     rgb.save(dst, "JPEG", quality=quality, optimize=True)
                     out_images.append(dst)
                     continue
@@ -792,7 +880,7 @@ class DesktopWhatsAppEngine:
         self.log = log
         self.sleep = sleep_fn
         self.win = None
-        self.cursor_pos = (400, 400)
+        self.cursor_pos = (400.0, 400.0)
 
     def start(self):
         if not PYWINAUTO_AVAILABLE:
@@ -811,13 +899,12 @@ class DesktopWhatsAppEngine:
             raise DesktopUnavailableError("WhatsApp Desktop window did not appear within 18 seconds.")
 
         try:
-            if self.win.get_show_state() == 2:  # Minimized
+            if self.win.get_show_state() == 2:
                 self.win.restore()
             self.win.set_focus()
         except Exception as e:
             raise DesktopUnavailableError(f"Couldn't focus WhatsApp Desktop: {short_error(e)}")
 
-        # Quick UIA probe to verify WebView2 exposes controls (logged in)
         self.sleep(random.uniform(2.0, 3.5))
         if not self._has_logged_in_controls():
             raise DesktopUnavailableError(
@@ -852,23 +939,19 @@ class DesktopWhatsAppEngine:
 
     def _human_click_ctrl(self, ctrl):
         rect = ctrl.rectangle()
-        w = max(4, rect.right - rect.left)
-        h = max(4, rect.bottom - rect.top)
-        tx = int(rect.left + w * random.uniform(0.22, 0.78))
-        ty = int(rect.top + h * random.uniform(0.22, 0.78))
+        w = max(4.0, float(rect.right - rect.left))
+        h = max(4.0, float(rect.bottom - rect.top))
+        tx = rect.left + w * random.uniform(0.24, 0.76)
+        ty = rect.top + h * random.uniform(0.24, 0.76)
         sx, sy = self.cursor_pos
-        steps = random.randint(8, 15)
-        cx = (sx + tx) / 2 + random.uniform(-35, 35)
-        cy = (sy + ty) / 2 + random.uniform(-25, 25)
-        for i in range(1, steps + 1):
-            t = i / steps
-            x = int((1 - t) ** 2 * sx + 2 * (1 - t) * t * cx + t ** 2 * tx)
-            y = int((1 - t) ** 2 * sy + 2 * (1 - t) * t * cy + t ** 2 * ty)
-            win_mouse.move(coords=(x, y))
-            time.sleep(random.uniform(0.010, 0.025))
+
+        for x, y, dt in generate_fitts_trajectory(sx, sy, tx, ty, w, h):
+            win_mouse.move(coords=(int(round(x)), int(round(y))))
+            time.sleep(dt)
+
         self.cursor_pos = (tx, ty)
-        time.sleep(random.uniform(0.12, 0.28))
-        win_mouse.click(coords=(tx, ty))
+        time.sleep(random.uniform(0.11, 0.26))
+        win_mouse.click(coords=(int(round(tx)), int(round(ty))))
 
     def _find_button(self, patterns, timeout=12):
         deadline = time.time() + timeout
@@ -886,7 +969,60 @@ class DesktopWhatsAppEngine:
             self.sleep(0.4)
         return None
 
-    def open_chat(self, phone: str) -> str:
+    def verify_active_chat(self, phone: str, expected_name: str = "") -> bool:
+        """Verifies the open Desktop chat header matches target phone (or confirmed Contact Info)."""
+        try:
+            wrect = self.win.rectangle()
+            win_w = max(1, wrect.right - wrect.left)
+            header_bottom = wrect.top + 145
+            pane_left = wrect.left + int(win_w * 0.24)
+
+            header_texts = []
+            header_ctrl = None
+            for ctype in ("Text", "Button"):
+                for ctrl in self.win.descendants(control_type=ctype):
+                    try:
+                        r = ctrl.rectangle()
+                        if r.left >= pane_left and r.top <= header_bottom and ctrl.is_visible():
+                            t = (ctrl.window_text() or "").strip()
+                            if t and t.lower() not in ("search", "menu", "voice call", "video call", "more"):
+                                header_texts.append(t)
+                                if header_ctrl is None and len(t) >= 3:
+                                    header_ctrl = ctrl
+                    except Exception:
+                        continue
+
+            joined = "\n".join(header_texts)
+            if phone_matches_text(phone, joined):
+                return True
+            if text_has_conflicting_phone(phone, joined):
+                return False
+
+            # If saved under a contact name, open Contact Info drawer briefly to verify phone number
+            if header_ctrl is not None:
+                self._human_click_ctrl(header_ctrl)
+                self.sleep(random.uniform(1.0, 1.6))
+                info_texts = []
+                for ctrl in self.win.descendants(control_type="Text"):
+                    try:
+                        if ctrl.is_visible():
+                            info_texts.append((ctrl.window_text() or "").strip())
+                    except Exception:
+                        continue
+                win_keyboard.send_keys("{ESC}")
+                self.sleep(random.uniform(0.4, 0.7))
+                if phone_matches_text(phone, "\n".join(info_texts)):
+                    return True
+
+            # Last resort on Desktop: match normalized expected name if >= 3 chars and no conflicting phone
+            norm_exp = re.sub(r"\s+", " ", (expected_name or "").strip().lower())
+            if len(norm_exp) >= 3 and any(norm_exp in t.lower() for t in header_texts):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def open_chat(self, phone: str, expected_name: str = "") -> str:
         try:
             self.win.set_focus()
         except Exception:
@@ -895,7 +1031,6 @@ class DesktopWhatsAppEngine:
         deadline = time.time() + 20
         while time.time() < deadline:
             try:
-                # Check for invalid-number popup text
                 for txt in self.win.descendants(control_type="Text"):
                     val = (txt.window_text() or "").lower()
                     if "isn't on whatsapp" in val or "not on whatsapp" in val or "invalid" in val:
@@ -903,8 +1038,10 @@ class DesktopWhatsAppEngine:
                         if ok_btn:
                             self._human_click_ctrl(ok_btn)
                         return "INVALID"
-                # Check if Attach or Message composer is visible
                 if self._find_button([r"attach", r"add attachment"], timeout=1):
+                    self.sleep(random.uniform(0.8, 1.4))
+                    if not self.verify_active_chat(phone, expected_name):
+                        return "MISMATCH"
                     return "OK"
             except Exception:
                 pass
@@ -912,7 +1049,6 @@ class DesktopWhatsAppEngine:
         return "TIMEOUT"
 
     def inspect_conversation(self, skip_active: bool, cooldown_24h: bool) -> str:
-        """Best-effort UIA text inspection for opt-out and today's activity."""
         try:
             texts = []
             for ctrl in self.win.descendants(control_type="Text"):
@@ -923,7 +1059,6 @@ class DesktopWhatsAppEngine:
             for t in recent[-5:]:
                 if is_opt_out_text(t):
                     return "OPT_OUT"
-            # If "TODAY" appears near the bottom of Desktop chat tree, err on safe side if user asked to protect active chats
             if (skip_active or cooldown_24h) and any(t.upper() == "TODAY" for t in recent):
                 return "ACTIVE_TODAY"
         except Exception:
@@ -931,9 +1066,9 @@ class DesktopWhatsAppEngine:
         return "CLEAR"
 
     def _drip_type_desktop(self, text: str):
-        for idx, line in enumerate(text.splitlines()):
+        lines = text.splitlines()
+        for idx, line in enumerate(lines):
             for ch in line:
-                # Occasional realistic typo + backspace on lowercase ASCII letters
                 if ch in QWERTY_NEIGHBORS and random.random() < 0.022:
                     wrong = random.choice(QWERTY_NEIGHBORS[ch])
                     win_keyboard.send_keys(wrong, pause=0)
@@ -955,12 +1090,11 @@ class DesktopWhatsAppEngine:
                 else:
                     time.sleep(random.triangular(0.045, 0.145, 0.080))
 
-            if idx < len(text.splitlines()) - 1:
+            if idx < len(lines) - 1:
                 win_keyboard.send_keys("+{ENTER}", pause=0)
                 time.sleep(random.uniform(0.35, 0.85))
 
     def _select_files_in_windows_dialog(self, files):
-        """Navigates the standard Windows Open dialog to the staged temp folder and selects all files."""
         folder = os.path.dirname(os.path.abspath(files[0]))
         names_str = " ".join(f'"{os.path.basename(f)}"' for f in files)
         deadline = time.time() + 15
@@ -982,7 +1116,6 @@ class DesktopWhatsAppEngine:
         if dlg is None:
             raise RuntimeError("Windows File Open dialog did not appear.")
 
-        # Human folder-browsing dwell
         self.sleep(random.uniform(2.5, 5.5))
         edit = dlg.child_window(title="File name:", control_type="Edit")
         edit.set_edit_text(folder)
@@ -1030,8 +1163,6 @@ class DesktopWhatsAppEngine:
         self._human_click_ctrl(menu_item)
 
         self._select_files_in_windows_dialog(files)
-
-        # Preview verification dwell
         self.sleep(random.uniform(2.5, 5.0))
         if caption:
             self._drip_type_desktop(caption)
@@ -1045,11 +1176,11 @@ class DesktopWhatsAppEngine:
         self.sleep(random.uniform(2.8, 4.5))
 
     def close(self):
-        pass  # Never force-close the user's running WhatsApp Desktop app
+        pass
 
 
 # ---------------------------------------------------------------------------
-# Engine 2: Playwright Browser Engine (In-App SPA Navigation + Drip Writer)
+# Engine 2: Playwright Browser Engine (Scoped SPA + Header Verification + Fitts)
 # ---------------------------------------------------------------------------
 class BrowserWhatsAppEngine:
     name = "Browser (Playwright SPA)"
@@ -1117,26 +1248,22 @@ class BrowserWhatsAppEngine:
         return False
 
     def _human_click(self, locator):
-        """Moves pointer along a gentle curved path to a jittered inner point, hovers, then clicks."""
+        """Fitts's-law + minimum-jerk ease-in/ease-out mouse glide to an off-center point."""
         locator.wait_for(state="visible", timeout=15000)
         box = locator.bounding_box()
         if not box or box["width"] < 2 or box["height"] < 2:
             locator.click()
             return
-        tx = box["x"] + box["width"] * random.uniform(0.22, 0.78)
-        ty = box["y"] + box["height"] * random.uniform(0.22, 0.78)
+        tx = box["x"] + box["width"] * random.uniform(0.24, 0.76)
+        ty = box["y"] + box["height"] * random.uniform(0.24, 0.76)
         sx, sy = self.cursor_pos
-        steps = random.randint(9, 16)
-        cx = (sx + tx) / 2 + random.uniform(-45, 45)
-        cy = (sy + ty) / 2 + random.uniform(-35, 35)
-        for i in range(1, steps + 1):
-            t = i / steps
-            x = (1 - t) ** 2 * sx + 2 * (1 - t) * t * cx + t ** 2 * tx
-            y = (1 - t) ** 2 * sy + 2 * (1 - t) * t * cy + t ** 2 * ty
+
+        for x, y, dt in generate_fitts_trajectory(sx, sy, tx, ty, box["width"], box["height"]):
             self.page.mouse.move(x, y)
-            time.sleep(random.uniform(0.008, 0.022))
+            time.sleep(dt)
+
         self.cursor_pos = (tx, ty)
-        time.sleep(random.uniform(0.12, 0.30))
+        time.sleep(random.uniform(0.11, 0.28))
         self.page.mouse.click(tx, ty, delay=random.randint(45, 115))
 
     def _drip_type(self, text: str):
@@ -1144,7 +1271,6 @@ class BrowserWhatsAppEngine:
         lines = text.splitlines()
         for idx, line in enumerate(lines):
             for ch in line:
-                # Rare realistic typo + backspace on lowercase ASCII letters
                 if ch in QWERTY_NEIGHBORS and random.random() < 0.022:
                     wrong = random.choice(QWERTY_NEIGHBORS[ch])
                     self.page.keyboard.type(wrong)
@@ -1155,7 +1281,6 @@ class BrowserWhatsAppEngine:
                 if ord(ch) < 128:
                     self.page.keyboard.type(ch)
                 else:
-                    # Unicode / Hindi / Emoji characters insert reliably without dropping glyphs
                     self.page.keyboard.insert_text(ch)
 
                 if ch == " ":
@@ -1190,8 +1315,38 @@ class BrowserWhatsAppEngine:
             time.sleep(0.4)
         return "TIMEOUT"
 
+    def _get_new_chat_drawer(self):
+        """Returns the New Chat drawer container strictly excluding #pane-side and #main."""
+        drawer = self.page.locator(
+            'xpath=//*[translate(normalize-space(text()), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")="new chat"]'
+            '/ancestor::div[.//div[@contenteditable="true"] and not(.//*[@id="pane-side"]) and not(.//*[@id="main"])][1]'
+        ).first
+        try:
+            if drawer.is_visible():
+                return drawer
+        except PlaywrightError:
+            pass
+        return None
+
+    def _close_new_chat_drawer(self):
+        try:
+            drawer = self._get_new_chat_drawer()
+            if drawer is not None:
+                back_btn = drawer.locator('button[aria-label="Back"], div[aria-label="Back"], span[data-icon="back"]').first
+                if back_btn.is_visible():
+                    self._human_click(back_btn)
+                    time.sleep(0.3)
+                    return
+            self.page.keyboard.press("Escape")
+            time.sleep(0.3)
+        except PlaywrightError:
+            pass
+
     def _open_chat_via_spa_new_chat(self, phone: str) -> str:
-        """Opens any saved or unsaved WhatsApp number via in-app New Chat lookup (zero page reloads)."""
+        """
+        Opens any saved or unsaved WhatsApp number via the scoped New Chat drawer
+        (strictly isolated from #pane-side so it can never click your top inbox chat).
+        """
         new_chat_btn = self.page.locator(
             'button[aria-label="New chat"], div[title="New chat"], '
             'span[data-icon="new-chat-outline"], span[data-icon="chat"]'
@@ -1200,15 +1355,19 @@ class BrowserWhatsAppEngine:
             return "FALLBACK"
 
         self._human_click(new_chat_btn)
-        time.sleep(random.uniform(0.5, 1.0))
-
-        search_box = self.page.locator(
-            'div[contenteditable="true"][aria-label*="Search" i], '
-            'div[contenteditable="true"][data-tab="3"], '
-            'div[role="textbox"][contenteditable="true"]'
-        ).first
-        if not search_box.is_visible():
+        drawer = None
+        for _ in range(10):
+            drawer = self._get_new_chat_drawer()
+            if drawer is not None:
+                break
+            time.sleep(0.3)
+        if drawer is None:
             self.page.keyboard.press("Escape")
+            return "FALLBACK"
+
+        search_box = drawer.locator('div[contenteditable="true"]').first
+        if not search_box.is_visible():
+            self._close_new_chat_drawer()
             return "FALLBACK"
 
         self._human_click(search_box)
@@ -1216,71 +1375,183 @@ class BrowserWhatsAppEngine:
         self.page.keyboard.press("Backspace")
         time.sleep(random.uniform(0.2, 0.45))
 
-        # Drip-type phone number with leading '+' for accurate unsaved-number lookup
         lookup_num = f"+{phone}" if not phone.startswith("+") else phone
         for ch in lookup_num:
             self.page.keyboard.type(ch)
             time.sleep(random.uniform(0.04, 0.11))
 
-        # Wait up to 7 seconds for WhatsApp SPA to resolve contact or report not on WhatsApp
-        deadline = time.time() + 7.5
+        # Give WhatsApp SPA a moment to clear static items ("New group", "New contact") and fetch results
+        time.sleep(random.uniform(1.0, 1.5))
+
+        tail8 = phone[-8:] if len(phone) >= 8 else phone
         not_found_re = re.compile(r"no results found|not on whatsapp|isn't on whatsapp", re.I)
+        section_re = re.compile(r"not in your contacts|contacts on whatsapp|chats", re.I)
+        deadline = time.time() + 7.5
+
         while time.time() < deadline:
             try:
-                drawer = self.page.locator("#app")
-                # Check for explicit "Not on WhatsApp" / "No results found" text in New Chat pane
-                no_res = self.page.locator("span, div").filter(has_text=not_found_re)
-                if no_res.count() > 0:
-                    for i in range(min(3, no_res.count())):
-                        if no_res.nth(i).is_visible():
-                            text_snippet = no_res.nth(i).inner_text().strip()
-                            if len(text_snippet) < 80 and not_found_re.search(text_snippet):
-                                self.page.keyboard.press("Escape")
-                                return "INVALID"
+                drawer_text = drawer.inner_text()
+                if not_found_re.search(drawer_text):
+                    self._close_new_chat_drawer()
+                    return "INVALID"
 
-                # Look for clickable Chat button or contact result row in the New Chat drawer
-                chat_btn = self.page.locator('button:has-text("Chat")').first
-                if chat_btn.is_visible():
+                # 1. Explicit "Chat" action button inside the drawer (unsaved number lookup)
+                chat_btn = drawer.locator('button:has-text("Chat")').first
+                if chat_btn.count() > 0 and chat_btn.is_visible():
                     self._human_click(chat_btn)
                     return self._wait_chat_or_invalid(timeout=15000)
 
-                result_row = self.page.locator(
-                    'div[role="listitem"] div[role="button"], '
-                    'div[data-testid="cell-frame-container"]'
-                )
-                if result_row.count() > 0 and result_row.first.is_visible():
-                    self._human_click(result_row.first)
-                    return self._wait_chat_or_invalid(timeout=15000)
+                # 2. Scoped result rows strictly inside drawer (and never inside #pane-side or #main)
+                rows = drawer.locator('div[role="listitem"], div[data-testid="cell-frame-container"]')
+                row_count = rows.count()
+                has_result_section = bool(section_re.search(drawer_text))
+
+                for i in range(min(row_count, 8)):
+                    cand = rows.nth(i)
+                    if not cand.is_visible():
+                        continue
+                    in_forbidden = cand.evaluate("el => !!(el.closest('#pane-side') || el.closest('#main'))")
+                    if in_forbidden:
+                        continue
+
+                    row_txt = (cand.inner_text() or "").strip()
+                    first_line = row_txt.splitlines()[0].strip().lower() if row_txt else ""
+                    if not first_line or first_line in STATIC_NEW_CHAT_ITEMS:
+                        continue
+
+                    row_digits = "".join(ch for ch in row_txt if ch.isdigit())
+                    # Click if digits match OR drawer explicitly rendered a contact-results section
+                    if (tail8 and tail8 in row_digits) or has_result_section:
+                        self._human_click(cand)
+                        return self._wait_chat_or_invalid(timeout=15000)
             except PlaywrightError:
                 pass
             time.sleep(0.4)
 
-        self.page.keyboard.press("Escape")
+        self._close_new_chat_drawer()
         return "FALLBACK"
 
-    def open_chat(self, phone: str) -> str:
-        # Tier 1: In-App SPA New Chat lookup (zero React reload)
+    def verify_active_chat(self, phone: str, expected_name: str = "") -> bool:
+        """
+        Fail-closed 3-tier verification that the open chat matches `phone`:
+          Tier 1: Check #main header phone digits (instant for unsaved contacts)
+          Tier 2: Check #main message data-id attributes for @c.us JID match/mismatch
+          Tier 3: Open Contact Info drawer, confirm phone digits, and close it cleanly
+        """
+        tail = phone[-10:] if len(phone) >= 10 else phone
+        if not tail:
+            return False
+
+        # Tier 1: #main header digits
         try:
-            spa_status = self._open_chat_via_spa_new_chat(phone)
-            if spa_status in ("OK", "INVALID", "TIMEOUT"):
-                return spa_status
+            header = self.page.locator("#main header").first
+            if not header.is_visible():
+                return False
+            header_text = header.inner_text() or ""
+            if phone_matches_text(phone, header_text):
+                return True
+            if text_has_conflicting_phone(phone, header_text):
+                self.log(f"🛑 Header shows a different phone number than {phone}!")
+                return False
+        except PlaywrightError:
+            return False
+
+        # Tier 2: #main message data-id JIDs (works even when saved under a nickname)
+        try:
+            c_us_phones = self.page.evaluate(r"""() => {
+                const main = document.querySelector('#main');
+                if (!main) return [];
+                const found = new Set();
+                for (const el of main.querySelectorAll('[data-id]')) {
+                    const id = el.getAttribute('data-id') || '';
+                    const m = id.match(/_(\d{8,15})@c\.us_/);
+                    if (m) found.add(m[1]);
+                }
+                return Array.from(found);
+            }""")
+            if c_us_phones:
+                if any(p.endswith(tail) or tail in p for p in c_us_phones):
+                    return True
+                self.log(f"🛑 Chat JIDs ({', '.join(c_us_phones[:2])}) do not match target {phone}!")
+                return False
         except PlaywrightError:
             pass
 
-        # Tier 2: Resilient URL fallback if WhatsApp updated New Chat DOM selectors
-        self.log("ℹ️ Using direct URL fallback for this chat...")
+        # Tier 3: Open Contact Info drawer to verify saved contact's actual phone number
+        try:
+            header_title = self.page.locator(
+                '#main header span[dir="auto"], #main header div[role="button"]'
+            ).first
+            if not header_title.is_visible():
+                return False
+            self._human_click(header_title)
+
+            info_panel = self.page.locator(
+                'xpath=//*[contains(translate(normalize-space(text()), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "contact info") '
+                'or contains(translate(normalize-space(text()), "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "business info")]'
+                '/ancestor::div[not(.//*[@id="main"]) and not(.//*[@id="pane-side"])][last()]'
+            ).first
+
+            matched = False
+            deadline = time.time() + 4.5
+            while time.time() < deadline:
+                try:
+                    if info_panel.is_visible():
+                        panel_text = info_panel.inner_text() or ""
+                        if phone_matches_text(phone, panel_text):
+                            matched = True
+                            break
+                        if text_has_conflicting_phone(phone, panel_text):
+                            matched = False
+                            break
+                except PlaywrightError:
+                    pass
+                time.sleep(0.3)
+
+            # Close Contact Info drawer cleanly
+            try:
+                close_btn = info_panel.locator(
+                    'button[aria-label="Close"], div[aria-label="Close"], span[data-icon="x"]'
+                ).first
+                if close_btn.count() > 0 and close_btn.is_visible():
+                    self._human_click(close_btn)
+                else:
+                    self.page.keyboard.press("Escape")
+            except PlaywrightError:
+                self.page.keyboard.press("Escape")
+            time.sleep(random.uniform(0.4, 0.7))
+
+            return matched
+        except PlaywrightError:
+            return False
+
+    def open_chat(self, phone: str, expected_name: str = "") -> str:
+        # Tier 1: Scoped In-App SPA New Chat lookup (zero React reload)
+        try:
+            spa_status = self._open_chat_via_spa_new_chat(phone)
+            if spa_status == "INVALID":
+                return "INVALID"
+            if spa_status == "OK":
+                time.sleep(random.uniform(0.6, 1.1))
+                if self.verify_active_chat(phone, expected_name):
+                    return "OK"
+                self.log(f"⚠️ SPA opened a mismatched chat for {phone} — recovering via direct URL...")
+        except PlaywrightError:
+            pass
+
+        # Tier 2: Resilient URL fallback + mandatory verification
         if not self._goto_with_retry(f"https://web.whatsapp.com/send?phone={phone}"):
             return "TIMEOUT"
-        return self._wait_chat_or_invalid(timeout=30000)
+        status = self._wait_chat_or_invalid(timeout=30000)
+        if status != "OK":
+            return status
+
+        time.sleep(random.uniform(0.8, 1.3))
+        if not self.verify_active_chat(phone, expected_name):
+            return "MISMATCH"
+        return "OK"
 
     def inspect_conversation(self, skip_active: bool, cooldown_24h: bool) -> str:
-        """
-        Inspects active chat for:
-          1. English/Hinglish STOP opt-outs in last 3 incoming bubbles -> 'OPT_OUT'
-          2. Last bubble from today and incoming -> 'ACTIVE_INQUIRY' (buyer waiting for reply)
-          3. Last bubble from today and outgoing -> 'COOLDOWN_24H' (you already replied/voice-noted today)
-        """
-        # 1. Check opt-out in last 3 incoming messages
         incoming = self.page.locator("#main div.message-in")
         in_count = incoming.count()
         for i in range(max(0, in_count - 3), in_count):
@@ -1293,7 +1564,6 @@ class BrowserWhatsAppEngine:
         if not skip_active and not cooldown_24h:
             return "CLEAR"
 
-        # 2. Check very last message bubble direction + whether it's from today
         all_msgs = self.page.locator("#main div.message-in, #main div.message-out")
         total_msgs = all_msgs.count()
         if total_msgs == 0:
@@ -1312,14 +1582,11 @@ class BrowserWhatsAppEngine:
 
             is_today = is_today_in_pre_plain_text(pre_plain)
             if not is_today:
-                # Secondary check: see if the last date-divider pill in #main reads "TODAY"
-                dividers = self.page.locator('#main div[role="row"] span, #main span[dir="auto"]')
-                # Lightweight JS check for the final date divider in #main
-                is_today = bool(self.page.evaluate("""() => {
+                is_today = bool(self.page.evaluate(r"""() => {
                     const main = document.querySelector('#main');
                     if (!main) return false;
                     const pills = Array.from(main.querySelectorAll('span')).map(s => (s.textContent || '').trim().toUpperCase());
-                    const dateWords = pills.filter(t => t === 'TODAY' || t === 'YESTERDAY' || /^\\d{1,2}\\/\\d{1,2}\\/\\d{2,4}$/.test(t));
+                    const dateWords = pills.filter(t => t === 'TODAY' || t === 'YESTERDAY' || /^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(t));
                     return dateWords.length > 0 && dateWords[dateWords.length - 1] === 'TODAY';
                 }"""))
 
@@ -1366,7 +1633,6 @@ class BrowserWhatsAppEngine:
         menu_pattern = re.compile(r"^\s*document", re.I) if is_pdf else re.compile(r"photos?\s*(&|and)\s*videos?", re.I)
         with self.page.expect_file_chooser(timeout=15000) as fc_info:
             self._human_click(self.page.get_by_text(menu_pattern).first)
-        # Human folder-browsing dwell before handing files to picker
         self.sleep(random.uniform(2.5, 5.5))
         fc_info.value.set_files(files)
 
@@ -1377,8 +1643,6 @@ class BrowserWhatsAppEngine:
             'span[data-icon="wds-ic-send-filled"]'
         ).last
         send_btn.wait_for(state="visible", timeout=25000)
-
-        # Human preview verification dwell
         self.sleep(random.uniform(2.0, 4.8))
 
         if caption:
@@ -1424,12 +1688,12 @@ class BrowserWhatsAppEngine:
 
 
 # ---------------------------------------------------------------------------
-# V3 Unified GUI Application
+# V3.1 Unified GUI Application
 # ---------------------------------------------------------------------------
 class BroadcastApp:
     def __init__(self, root, auto_start=False):
         self.root = root
-        self.root.title("WhatsApp Smart Broadcaster V3 — Human-Behavior Edition")
+        self.root.title("WhatsApp Smart Broadcaster V3.1 — Hardened Edition")
         self.root.geometry("1160x810")
         self.root.minsize(1000, 700)
         self.root.configure(bg=COLORS["bg"])
@@ -1438,7 +1702,7 @@ class BroadcastApp:
         self.is_paused = False
         self.pause_event = threading.Event()
         self.pause_event.set()
-        self.manual_action = None  # None | "skip" | "retry"
+        self.manual_action = None
 
         self.auto_start = auto_start
         self.config = load_config()
@@ -1521,11 +1785,11 @@ class BroadcastApp:
 
         header = tk.Frame(self.root, bg=c["header"])
         header.pack(fill="x")
-        tk.Label(header, text="💬  WhatsApp Smart Broadcaster V3", bg=c["header"], fg="white",
+        tk.Label(header, text="💬  WhatsApp Smart Broadcaster V3.1", bg=c["header"], fg="white",
                  font=("Segoe UI", 15, "bold")).pack(anchor="w", padx=20, pady=(12, 0))
         tk.Label(
             header,
-            text="Desktop-First + SPA Fallback · Pause/Takeover · Drip-Writer · Active-Chat & 24h Mobile Cooldown · Read-Only Excel",
+            text="Desktop-First + Scoped SPA · Verified Chat Guard · Fitts Mouse Curves · Pause/Takeover · Read-Only Excel",
             bg=c["header"], fg=c["header_sub"], font=FONT_SMALL
         ).pack(anchor="w", padx=20, pady=(0, 12))
 
@@ -1535,7 +1799,6 @@ class BroadcastApp:
         body.columnconfigure(1, weight=1)
         body.rowconfigure(0, weight=1)
 
-        # ---- Scrollable left pane
         left_wrap = tk.Frame(body, bg=c["bg"])
         left_wrap.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         left_wrap.rowconfigure(0, weight=1)
@@ -1594,7 +1857,7 @@ class BroadcastApp:
         self.lbl_placeholders = ttk.Label(inner, text="", style="Muted.TLabel", wraplength=485, justify="left")
         self.lbl_placeholders.grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
-        # ---- 2. Pictures & PDFs (Primary for Media-Only Workflow)
+        # ---- 2. Photos & PDFs
         inner = self._card(left, "🖼  Photos & PDF catalogs (Primary media)")
         inner.columnconfigure(0, weight=1)
         self.ent_image = ttk.Entry(inner)
@@ -1736,7 +1999,7 @@ class BroadcastApp:
         self.btn_stop = ttk.Button(btn_frame, text="⏹  Stop", style="Danger.TButton", command=self.stop_broadcast, state="disabled")
         self.btn_stop.grid(row=0, column=2, sticky="we")
 
-        # ---- Right Panel: Manual Takeover Bar + Live Activity Log
+        # ---- Right Panel: Manual Takeover + Activity Log
         takeover_card = tk.Frame(right, bg=c["card"], highlightbackground=c["border"],
                                  highlightcolor=c["border"], highlightthickness=1)
         takeover_card.pack(fill="x", pady=(0, 10))
@@ -1932,10 +2195,6 @@ class BroadcastApp:
         self.pause_event.set()
 
     def check_pause_point(self, stage_label: str) -> str:
-        """
-        Safe checkpoint checked before opening a chat, before attaching, and before sending.
-        Returns: 'continue' | 'resume_reopen' | 'skip' | 'retry' | 'stop'
-        """
         if not self.is_running:
             return "stop"
         if self.pause_event.is_set():
@@ -1955,7 +2214,6 @@ class BroadcastApp:
         if action in ("skip", "retry"):
             return action
 
-        # 4-second hands-off settle countdown before taking back focus
         for sec in (4, 3, 2, 1):
             if not self.is_running:
                 return "stop"
@@ -2088,7 +2346,7 @@ class BroadcastApp:
                 f"Exported to:\n{EXPORT_DIR}\n\n"
                 f"• {os.path.basename(sup_p)} ({n_sup} opt-out/invalid)\n"
                 f"• {os.path.basename(hist_p)} ({n_hist} sent)\n"
-                f"• {os.path.basename(skip_p)} ({n_skip} skipped active chats)",
+                f"• {os.path.basename(skip_p)} ({n_skip} skipped/blocked)",
             )
         except Exception as e:
             messagebox.showerror("Export Error", str(e))
@@ -2154,7 +2412,6 @@ class BroadcastApp:
 
     # --- Sleep, Network, Business Hours & Engine Factory ----------------------
     def interruptible_sleep(self, seconds: float):
-        """Sleeps in 200ms slices, freezing cleanly if the user hits Pause or Stop."""
         remaining = float(seconds)
         while self.is_running and remaining > 0:
             if not self.pause_event.is_set():
@@ -2201,7 +2458,7 @@ class BroadcastApp:
 
     def _create_and_start_engine(self, cfg: dict):
         mode = cfg.get("engine_mode", ENGINE_MODES[0])
-        if mode != ENGINE_MODES[2]:  # Auto or Desktop Only
+        if mode != ENGINE_MODES[2]:
             desktop_engine = DesktopWhatsAppEngine(self.log, self.interruptible_sleep)
             try:
                 desktop_engine.start()
@@ -2258,7 +2515,7 @@ class BroadcastApp:
         try:
             status = engine.open_chat(test_phone)
             if status != "OK":
-                self.log(f"❌ Could not open chat for {test_phone} ({status}).")
+                self.log(f"❌ Could not verify/open chat for {test_phone} ({status}).")
                 return
             self.interruptible_sleep(random.uniform(1.8, 3.0))
 
@@ -2274,7 +2531,7 @@ class BroadcastApp:
                     engine.send_media(staged_pdfs, is_pdf=True, caption="" if staged_imgs else rendered)
 
             self._progress(1, 1)
-            self.log(f"✅ Test preview delivered via {engine.name} to {test_phone}!")
+            self.log(f"✅ Verified test preview delivered via {engine.name} to {test_phone}!")
         finally:
             if contact_tmp and os.path.exists(contact_tmp):
                 shutil.rmtree(contact_tmp, ignore_errors=True)
@@ -2333,6 +2590,7 @@ class BroadcastApp:
                 f"Payload: {mode_txt}\n"
                 f"Business hours: {hrs}\n\n"
                 f"Pending eligible contacts: {info['pending']} (target cap: {self.config['daily_limit']})\n"
+                f"Every chat is verified against the target phone before sending.\n"
                 f"Your Excel file remains 100% read-only. You can hit ⏸ Pause anytime.\n\nProceed?",
             )
             if not ok:
@@ -2382,7 +2640,7 @@ class BroadcastApp:
 
         suppressed = self.db.get_suppressed_phones()
         done_phones = self.db.get_sent_phones(campaign_id)
-        sent_today = invalid = optouts = active_skipped = dupes = partial = skipped_suppressed = 0
+        sent_today = invalid = optouts = active_skipped = mismatch_skipped = dupes = partial = skipped_suppressed = 0
         sent_since_break = 0
         next_break_at = random.randint(6, 13) if cfg["daily_cap_jitter"] else 10
 
@@ -2392,7 +2650,6 @@ class BroadcastApp:
         engine = self._create_and_start_engine(cfg)
         try:
             self.ui_queue.put(("status", f"Running on {engine.name}…"))
-            # Human startup ritual pause before touching first chat
             warmup = random.uniform(4.5, 9.5)
             self.log(f"⏳ Natural session warm-up ({warmup:.1f}s)...")
             self.interruptible_sleep(warmup)
@@ -2410,7 +2667,6 @@ class BroadcastApp:
                 if not self.wait_for_business_hours(cfg):
                     break
 
-                # Pause checkpoint BEFORE touching next contact
                 cp = self.check_pause_point("opening next chat")
                 if cp == "stop":
                     break
@@ -2455,12 +2711,12 @@ class BroadcastApp:
                     continue
 
                 label = name or phone
-                self.log(f"[{sent_today + 1}/{effective_limit}] Opening chat for {label} ({phone})...")
+                self.log(f"[{sent_today + 1}/{effective_limit}] Opening & verifying chat for {label} ({phone})...")
 
                 step_sent = False
                 contact_tmp = None
                 try:
-                    status = engine.open_chat(phone)
+                    status = engine.open_chat(phone, expected_name=name)
 
                     if status == "INVALID":
                         self.log(f"🚫 {label} ({phone}) is NOT on WhatsApp — suppressed in SQLite.")
@@ -2470,15 +2726,22 @@ class BroadcastApp:
                         row_idx += 1
                         self.interruptible_sleep(random.uniform(2.0, 4.0))
                         continue
+                    elif status == "MISMATCH":
+                        self.log(
+                            f"🛑 Safety block: couldn't confirm open chat belongs to {label} ({phone}) — "
+                            f"skipped to prevent messaging the wrong customer!"
+                        )
+                        self.db.log_skip(campaign_id, phone, name, "Chat verification mismatch")
+                        mismatch_skipped += 1
+                        row_idx += 1
+                        continue
                     elif status == "TIMEOUT":
                         self.log(f"⚠️ Slow load for {label} — skipping for now (will retry next run).")
                         row_idx += 1
                         continue
 
-                    # Natural chat-glance pause before inspecting or attaching
-                    self.interruptible_sleep(random.uniform(1.8, 4.2))
+                    self.interruptible_sleep(random.uniform(1.8, 4.0))
 
-                    # Pause checkpoint AFTER opening chat, BEFORE sending anything
                     cp = self.check_pause_point(f"sending to {label}")
                     if cp == "stop":
                         break
@@ -2487,10 +2750,9 @@ class BroadcastApp:
                         row_idx += 1
                         continue
                     if cp in ("retry", "resume_reopen"):
-                        # Re-open target chat cleanly so we never send into a chat you manually opened while paused
+                        # Re-open and re-verify target chat cleanly
                         continue
 
-                    # Conversation & mobile-reply guards
                     conv_state = engine.inspect_conversation(cfg["skip_active_chats"], cfg["cooldown_24h"])
                     if conv_state == "OPT_OUT":
                         self.log(f"🛑 {label} replied STOP! Permanently opted out in SQLite.")
@@ -2518,7 +2780,6 @@ class BroadcastApp:
                         row_idx += 1
                         continue
 
-                    # Send payload
                     if not image_files and not pdf_files:
                         self.log(f"✍️ Drip-typing message to {label}...")
                         engine.send_text(message_text)
@@ -2537,7 +2798,9 @@ class BroadcastApp:
                             if cp_pdf == "stop":
                                 raise RuntimeError("Stopped before PDF step")
                             if cp_pdf == "resume_reopen":
-                                engine.open_chat(phone)
+                                reopen_status = engine.open_chat(phone, expected_name=name)
+                                if reopen_status != "OK":
+                                    raise RuntimeError(f"Chat re-verification failed before PDF ({reopen_status})")
                                 self.interruptible_sleep(1.5)
                             self.log(f"📄 Sending {len(staged_pdfs)} PDF(s) to {label}...")
                             engine.send_media(staged_pdfs, is_pdf=True, caption="" if staged_imgs else message_text)
@@ -2548,10 +2811,9 @@ class BroadcastApp:
                     done_phones.add(phone)
                     self.db.record_send(campaign_id, phone, name, status="sent")
                     self._progress(sent_today, effective_limit)
-                    self.log(f"✅ Delivered to {label}! ({sent_today}/{effective_limit})")
+                    self.log(f"✅ Verified & delivered to {label}! ({sent_today}/{effective_limit})")
                     row_idx += 1
 
-                    # Right-skewed pacing & irregular coffee breaks
                     if sent_today < effective_limit and self.is_running:
                         if sent_since_break >= next_break_at:
                             coffee_break = random.randint(300, 540)
@@ -2582,14 +2844,13 @@ class BroadcastApp:
                     if contact_tmp and os.path.exists(contact_tmp):
                         shutil.rmtree(contact_tmp, ignore_errors=True)
 
-            # Clean human wind-down pause before closing browser session
             if self.is_running and sent_today > 0:
                 self.interruptible_sleep(random.uniform(4.0, 7.5))
 
             self.log(
                 f"📊 Summary ({engine.name}) — sent: {sent_today} · partial: {partial} · "
-                f"active/24h skipped: {active_skipped} · invalid: {invalid} · "
-                f"opted out: {optouts} · suppressed: {skipped_suppressed} · already sent: {dupes}"
+                f"active/24h skipped: {active_skipped} · mismatch blocked: {mismatch_skipped} · "
+                f"invalid: {invalid} · opted out: {optouts} · suppressed: {skipped_suppressed} · already sent: {dupes}"
             )
         finally:
             engine.close()
